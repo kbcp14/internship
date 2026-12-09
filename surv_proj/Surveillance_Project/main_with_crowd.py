@@ -327,7 +327,7 @@ class TelegramBot:
                 return False, res.get("description", "Authentication failed")
         except Exception as e:
             self._connected = False
-            return False, f"Network error: {str(e)}"
+            return False, "Could not reach Telegram."
 
     @property
     def is_connected(self) -> bool:
@@ -830,6 +830,7 @@ class SurveillanceEngine:
         enable_zone: bool = True,
         enable_crowd: bool = True,
         incident_mgr=None,
+        incident_handler=None,
     ):
         sources = get_sources_dict()
         if source_key not in sources:
@@ -855,9 +856,12 @@ class SurveillanceEngine:
         self.stabilise = not self.is_live
         self.max_width = LIVE_MAX_WIDTH if self.is_live else 0
         self.stab = ZoneStabiliser()
-        self.bot = bot if bot is not None else TelegramBot()
+        self.bot = bot if bot is not None else (TelegramBot() if incident_handler is None else None)
         self.audio = None
-        self.incident_mgr = incident_mgr if incident_mgr is not None else (IncidentManager() if IncidentManager else None)
+        self.incident_mgr = incident_mgr
+        if self.incident_mgr is None and incident_handler is None and IncidentManager:
+            self.incident_mgr = IncidentManager()
+        self.incident_handler = incident_handler
 
         self._model = model
         self.cap = None
@@ -958,7 +962,7 @@ class SurveillanceEngine:
         scale = self.max_width / float(w)
         return cv2.resize(frame, (self.max_width, int(round(h * scale))), interpolation=cv2.INTER_AREA)
 
-    def read(self, skip=0):
+    def read(self, skip=0, loop=True):
         if self.cap is None:
             self.open()
 
@@ -970,7 +974,7 @@ class SurveillanceEngine:
         for _ in range(max(0, skip)):
             self.cap.read()
         ok, frame = self.cap.read()
-        if (not ok or frame is None) and not self.is_live:
+        if (not ok or frame is None) and not self.is_live and loop:
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             self.stab.reset()
             self.zone.transform = None
@@ -985,6 +989,31 @@ class SurveillanceEngine:
     def clear_zone(self):
         self.zone.clear_zone()
         self.person_states.clear()
+
+    def record_alert(self, frame, stats, incident_type, timestamp, snapshot_path, details, track_id=None):
+        incident = dict(
+            incident_type=incident_type, video_name=self.video_name, camera_id=self.camera_id,
+            track_id=track_id, people_count=stats.total_people, in_zone_count=stats.people_in_zone,
+            details=details,
+        )
+        if self.incident_handler is not None:
+            return self.incident_handler(frame, incident, stats.cluster_sizes, timestamp)
+
+        cv2.imwrite(snapshot_path, frame)
+        if incident_type == "Intrusion":
+            sent = self.bot.send_intrusion_alert(
+                frame, self.video_name, self.camera_id, track_id, stats.total_people, timestamp,
+            )
+        else:
+            sent = self.bot.send_crowd_alert(
+                frame, self.video_name, self.camera_id, stats.total_people, stats.cluster_sizes, timestamp,
+            )
+        if self.incident_mgr:
+            self.incident_mgr.log(
+                **incident, snapshot_path=snapshot_path,
+                status="Queued for Telegram" if sent else "Logged Locally",
+            )
+        return sent
 
     # ---- PER-FRAME PROCESSING PIPELINE ----
     def process(self, frame: np.ndarray) -> Tuple[np.ndarray, FrameStats]:
@@ -1154,32 +1183,10 @@ class SurveillanceEngine:
                 # 2. Save snapshot locally to alerts/intrusion/
                 snap_filename = f"intrusion_{self.video_name}_ID{intruder_id}_{int(now)}.jpg"
                 snap_path = os.path.join(INTRUSION_ALERT_DIR, snap_filename)
-                cv2.imwrite(snap_path, evidence_frame)
-
-                # 3. Deliver to Telegram Bot
-                tg_sent = self.bot.send_intrusion_alert(
-                    evidence_frame,
-                    self.video_name,
-                    self.camera_id,
-                    intruder_id,
-                    stats.total_people,
-                    time_str,
+                stats.telegram_sent |= self.record_alert(
+                    evidence_frame, stats, "Intrusion", time_str, snap_path,
+                    f"Person ID #{intruder_id} crossed boundary into restricted zone.", intruder_id,
                 )
-                stats.telegram_sent |= tg_sent
-
-                # 4. Log to Incident Manager
-                if self.incident_mgr:
-                    self.incident_mgr.log(
-                        incident_type="Intrusion",
-                        video_name=self.video_name,
-                        camera_id=self.camera_id,
-                        track_id=intruder_id,
-                        people_count=stats.total_people,
-                        in_zone_count=stats.people_in_zone,
-                        snapshot_path=snap_path,
-                        status="Delivered to Telegram" if tg_sent else "Logged Locally",
-                        details=f"Person ID #{intruder_id} crossed boundary into restricted zone.",
-                    )
         elif stats.people_in_zone > 0:
             # Person still inside zone (no duplicate Telegram alert, but active status)
             stats.intrusion_alert = True
@@ -1236,30 +1243,10 @@ class SurveillanceEngine:
                     )
                     snap_filename = f"overcrowd_{self.video_name}_{int(now)}.jpg"
                     snap_path = os.path.join(CROWD_ALERT_DIR, snap_filename)
-                    cv2.imwrite(snap_path, c_frame)
-
-                    tg_sent = self.bot.send_crowd_alert(
-                        c_frame,
-                        self.video_name,
-                        self.camera_id,
-                        stats.total_people,
-                        stats.cluster_sizes,
-                        time_str,
+                    stats.telegram_sent |= self.record_alert(
+                        c_frame, stats, "Overcrowding", time_str, snap_path,
+                        f"Crowd threshold exceeded. {stats.crowd_count} cluster(s) detected.",
                     )
-                    stats.telegram_sent |= tg_sent
-
-                    if self.incident_mgr:
-                        self.incident_mgr.log(
-                            incident_type="Overcrowding",
-                            video_name=self.video_name,
-                            camera_id=self.camera_id,
-                            track_id=None,
-                            people_count=stats.total_people,
-                            in_zone_count=stats.people_in_zone,
-                            snapshot_path=snap_path,
-                            status="Delivered to Telegram" if tg_sent else "Logged Locally",
-                            details=f"Crowd threshold exceeded. {stats.crowd_count} cluster(s) detected.",
-                        )
                     self.crowd_start_time = now
         else:
             self.crowd_start_time = None

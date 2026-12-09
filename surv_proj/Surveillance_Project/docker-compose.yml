@@ -1,7 +1,61 @@
+x-healthcheck: &api-healthcheck
+  test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8000/health', timeout=2).close()"]
+  interval: 10s
+  timeout: 4s
+  retries: 5
+  start_period: 30s
+
 services:
-  surveillance-app:
-    build: .
+  dashboard:
+    build:
+      context: .
+      target: dashboard
     ports:
-      - "8501:8501"
-    env_file:
-      - .env
+      - "${RAILWAYGUARD_BIND_ADDRESS:-127.0.0.1}:8501:8501"
+    environment:
+      DETECTION_URL: http://detection:8000
+      INCIDENTS_URL: http://incidents:8000
+      TZ: ${RAILWAYGUARD_TIMEZONE:-UTC}
+    volumes:
+      - ./railway_videos:/app/railway_videos
+      - ./zone_config:/app/zone_config
+    healthcheck:
+      <<: *api-healthcheck
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8501/_stcore/health', timeout=2).close()"]
+    depends_on:
+      detection:
+        condition: service_healthy
+      incidents:
+        condition: service_healthy
+
+  detection:
+    build:
+      context: .
+      target: detection
+    environment:
+      INCIDENTS_URL: http://incidents:8000
+      TZ: ${RAILWAYGUARD_TIMEZONE:-UTC}
+    volumes:
+      - ./railway_videos:/app/railway_videos:ro
+      - ./zone_config:/app/zone_config:ro
+    depends_on:
+      incidents:
+        condition: service_healthy
+    healthcheck: *api-healthcheck
+
+  incidents:
+    build:
+      context: .
+      target: incidents
+    environment:
+      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TZ: ${RAILWAYGUARD_TIMEZONE:-UTC}
+    volumes:
+      - incident-data:/app/reports
+      - ./reports:/legacy/reports:ro
+      - ./alerts:/legacy/alerts:ro
+    healthcheck: *api-healthcheck
+
+volumes:
+  incident-data:

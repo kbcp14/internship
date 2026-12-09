@@ -1,5 +1,9 @@
-__pycache__/
-*.pyc
-.git
-*.pt
-.env
+**
+!Dockerfile
+!*.py
+!alert.mp3
+!.streamlit/
+!.streamlit/config.toml
+!models/
+!models/yolov8n.pt
+!models/yolov8m.pt

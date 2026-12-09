@@ -9,7 +9,7 @@ from __future__ import annotations
 import csv
 import json
 import os
-import time
+from uuid import uuid4
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import List, Optional
@@ -72,11 +72,14 @@ class IncidentManager:
                 print(f"[IncidentManager] Error loading incidents: {e}")
 
     def _save(self):
+        temporary_path = f"{self.file_path}.tmp"
         try:
-            with open(self.file_path, "w", encoding="utf-8") as f:
+            with open(temporary_path, "w", encoding="utf-8") as f:
                 json.dump([asdict(r) for r in self._incidents], f, indent=2)
-        except Exception as e:
-            print(f"[IncidentManager] Error saving incidents: {e}")
+            os.replace(temporary_path, self.file_path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
 
     def log(
         self,
@@ -89,9 +92,10 @@ class IncidentManager:
         snapshot_path: str,
         status: str = "Logged",
         details: str = "",
+        incident_id: Optional[str] = None,
     ) -> IncidentRecord:
         now = datetime.now()
-        rec_id = f"INC-{int(time.time() * 1000) % 1000000:06d}"
+        rec_id = incident_id or f"INC-{uuid4().hex[:12]}"
         rec = IncidentRecord(
             id=rec_id,
             timestamp=now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -108,11 +112,24 @@ class IncidentManager:
             details=details,
         )
         self._incidents.insert(0, rec)
-        self._save()
+        try:
+            self._save()
+        except OSError:
+            self._incidents.pop(0)
+            raise
         return rec
 
     def get_all(self) -> List[IncidentRecord]:
         return list(self._incidents)
+
+    def set_status(self, record: IncidentRecord, status: str):
+        old_status = record.status
+        record.status = status
+        try:
+            self._save()
+        except OSError:
+            record.status = old_status
+            raise
 
     def filter_incidents(
         self,

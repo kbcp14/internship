@@ -21,7 +21,6 @@ import html
 import io
 import json
 import os
-import shutil
 import time
 from datetime import datetime
 from typing import Optional
@@ -43,12 +42,8 @@ try:
 except Exception:
     HAS_CLICK = False
 
-try:
-    from ultralytics import YOLO
-except ImportError:
-    YOLO = None
-
 import main_with_crowd as core
+from service_clients import DetectionJob, IncidentsClient, ServiceError
 from main_with_crowd import (
     AudioManager,
     FrameStats,
@@ -66,6 +61,9 @@ from main_with_crowd import (
     scan_railway_videos,
     source_labels,
 )
+
+REMOTE_DETECTION = bool(os.getenv("DETECTION_URL"))
+REMOTE_INCIDENTS = bool(os.getenv("INCIDENTS_URL"))
 
 def safe_execute(func, *args, **kwargs):
     """Safely execute a function and swallow errors."""
@@ -479,7 +477,7 @@ DEFAULTS = {
     "started_at": None,
     "cam_index": 0,
     "cams": None,
-    "model_name": "yolov8m.pt" if os.path.exists("models/yolov8m.pt") or os.path.exists("yolov8m.pt") else "yolov8n.pt",
+    "model_name": "yolov8m.pt" if REMOTE_DETECTION or os.path.exists("models/yolov8m.pt") or os.path.exists("yolov8m.pt") else "yolov8n.pt",
     "conf_thresh": 0.20,
     "loiter_seconds": 3,
     "alert_cooldown": 5.0,
@@ -496,18 +494,18 @@ for k, v in DEFAULTS.items():
 # Model Loader with caching
 @st.cache_resource(show_spinner="Loading YOLOv8 Detection & Tracking Weights…")
 def load_yolo_model(weights_name: str):
-    if YOLO is None:
+    if core.YOLO is None:
         raise RuntimeError("ultralytics not installed - pip install ultralytics")
     cand = [os.path.join(core.MODELS_DIR, weights_name), weights_name, "yolov8n.pt"]
     for p in cand:
         if os.path.exists(p):
-            return YOLO(p)
-    return YOLO("yolov8n.pt")
+            return core.YOLO(p)
+    return core.YOLO("yolov8n.pt")
 
 
-def get_incident_manager() -> IncidentManager:
+def get_incident_manager() -> IncidentManager | IncidentsClient:
     if st.session_state.incident_mgr is None:
-        st.session_state.incident_mgr = IncidentManager(storage_dir="reports")
+        st.session_state.incident_mgr = IncidentsClient() if REMOTE_INCIDENTS else IncidentManager(storage_dir="reports")
     return st.session_state.incident_mgr
 
 
@@ -515,6 +513,14 @@ def get_telegram_bot() -> TelegramBot:
     if st.session_state.bot is None:
         st.session_state.bot = TelegramBot()
     return st.session_state.bot
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def get_remote_telegram_status():
+    try:
+        return IncidentsClient().telegram_status()
+    except ServiceError:
+        return {"configured": False, "connected": False}
 
 
 @st.cache_resource(show_spinner=False)
@@ -525,7 +531,12 @@ def get_audio_manager() -> AudioManager:
 def release_capture():
     eng = st.session_state.get("engine")
     if eng is not None:
-        safe_execute(eng.release)
+        try:
+            eng.release()
+        except ServiceError as exc:
+            st.warning(f"Could not stop detection: {exc}")
+        finally:
+            st.session_state.engine = None
 
 
 # ==============================================================================
@@ -589,7 +600,12 @@ def trigger_siren(slot):
 def render_header(slot, stats: Optional[FrameStats] = None, source_label: str = ""):
     running = st.session_state.running and not st.session_state.paused
     paused = st.session_state.running and st.session_state.paused
-    bot = get_telegram_bot()
+    if REMOTE_INCIDENTS:
+        telegram = get_remote_telegram_status()
+        telegram_connected = telegram["connected"] and st.session_state.telegram_enabled
+    else:
+        bot = get_telegram_bot()
+        telegram_connected = bot.enabled and bot.is_connected
 
     if stats and stats.intrusion_alert:
         dot_cls, status_txt = "hot", "INTRUSION ALERT"
@@ -604,7 +620,7 @@ def render_header(slot, stats: Optional[FrameStats] = None, source_label: str = 
 
     tg_pill = (
         f'<div class="status-pill"><i class="live-dot ok"></i>TG CONNECTED</div>'
-        if (bot.enabled and bot.is_connected)
+        if telegram_connected
         else f'<div class="status-pill"><i class="live-dot warn"></i>TG STANDBY</div>'
     )
 
@@ -731,7 +747,9 @@ def render_sidebar():
                 st.rerun()
     with c4:
         if st.button("🔄 RESTART", use_container_width=True):
-            if st.session_state.engine is not None:
+            if REMOTE_DETECTION:
+                release_capture()
+            elif st.session_state.engine is not None:
                 st.session_state.engine.restart()
             st.session_state.running = True
             st.session_state.paused = False
@@ -752,10 +770,23 @@ def render_sidebar():
 # ==============================================================================
 # ENGINE CREATION
 # ==============================================================================
-def get_active_engine(source_key: str) -> SurveillanceEngine:
-    sources = get_sources_dict()
-    cfg = sources[source_key]
+def get_active_engine(source_key: str) -> SurveillanceEngine | DetectionJob:
     sig = (source_key, st.session_state.cam_index, st.session_state.model_name)
+    settings = dict(
+        source_key=source_key, cam_index=st.session_state.cam_index,
+        crowd_size=int(st.session_state.crowd_size_thresh),
+        loiter_seconds=int(st.session_state.loiter_seconds),
+        conf=float(st.session_state.conf_thresh),
+        alert_cooldown=float(st.session_state.alert_cooldown),
+    )
+    if REMOTE_DETECTION:
+        settings.update(model_name=st.session_state.model_name, loop=True,
+                        telegram_enabled=bool(st.session_state.telegram_enabled))
+        if st.session_state.engine is None or st.session_state.engine_sig != settings:
+            release_capture()
+            st.session_state.engine = DetectionJob(settings)
+            st.session_state.engine_sig = settings
+        return st.session_state.engine
 
     eng = st.session_state.engine
     if eng is None or st.session_state.engine_sig != sig:
@@ -763,14 +794,9 @@ def get_active_engine(source_key: str) -> SurveillanceEngine:
             eng.release()
         model_obj = load_yolo_model(st.session_state.model_name)
         eng = SurveillanceEngine(
-            source_key=source_key,
-            cam_index=st.session_state.cam_index,
+            **settings,
             model=model_obj,
             bot=get_telegram_bot(),
-            crowd_size=st.session_state.crowd_size_thresh,
-            loiter_seconds=st.session_state.loiter_seconds,
-            conf=st.session_state.conf_thresh,
-            alert_cooldown=st.session_state.alert_cooldown,
             incident_mgr=get_incident_manager(),
         )
         st.session_state.engine = eng
@@ -791,12 +817,16 @@ def display_frame(slot, frame: np.ndarray, quality: int = 80):
         ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
         if ok:
             b64 = base64.b64encode(buf.tobytes()).decode()
-            slot.markdown(f'<img class="video-display-img" src="data:image/jpeg;base64,{b64}">', unsafe_allow_html=True)
+            display_jpeg(slot, b64)
             return
     except Exception:
         pass
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     slot.image(rgb, use_column_width=True)
+
+
+def display_jpeg(slot, jpeg):
+    slot.markdown(f'<img class="video-display-img" src="data:image/jpeg;base64,{jpeg}">', unsafe_allow_html=True)
 
 
 # ==============================================================================
@@ -902,7 +932,7 @@ def render_dashboard_page(source_key: str, source_label: str, hdr_slot):
         unsafe_allow_html=True,
     )
 
-    if not st.session_state.running:
+    if not st.session_state.running or st.session_state.paused:
         # Show standby preview frame with boundary
         preview = grab_preview_frame(source_key, st.session_state.cam_index)
         if preview is not None:
@@ -935,17 +965,33 @@ def render_dashboard_page(source_key: str, source_label: str, hdr_slot):
     last_ui_update = 0.0
 
     while st.session_state.running:
-        if st.session_state.paused:
-            time.sleep(0.1)
-            continue
-
-        ok, frame = engine.read()
-        if not ok:
-            time.sleep(0.04)
-            continue
-
-        frame, stats = engine.process(frame)
-        display_frame(vfeed_slot, frame, quality=75)
+        if REMOTE_DETECTION:
+            try:
+                result = engine.next_frame()
+            except ServiceError as exc:
+                st.session_state.running = False
+                release_capture()
+                st.error(str(exc))
+                return
+            if result["status"] in {"completed", "stopped", "failed"}:
+                st.session_state.running = False
+                break
+            if result["frame"] is None:
+                ctrl_slot.caption("Waiting for video frames…")
+                time.sleep(0.04)
+                continue
+            display_jpeg(vfeed_slot, result["frame"])
+            stats = FrameStats(**result["stats"])
+            if result["progress"] is not None:
+                ctrl_slot.progress(result["progress"], text=f'Frame {result["frame_number"]} of {result["total_frames"]}')
+        else:
+            ok, frame = engine.read()
+            if not ok:
+                ctrl_slot.caption("Waiting for video frames…")
+                time.sleep(0.04)
+                continue
+            frame, stats = engine.process(frame)
+            display_frame(vfeed_slot, frame, quality=75)
 
         now = time.time()
         if stats.alarm or (now - last_ui_update > 0.35):
@@ -959,7 +1005,7 @@ def render_dashboard_page(source_key: str, source_label: str, hdr_slot):
 
         time.sleep(0.002)
 
-    engine.release()
+    release_capture()
 
 
 # ==============================================================================
@@ -988,7 +1034,7 @@ def render_video_library_page():
         key="video_uploader",
     )
     if uploaded_file is not None:
-        save_dest = os.path.join(core.VIDEO_DIR, uploaded_file.name)
+        save_dest = os.path.join(core.VIDEO_DIR, os.path.basename(uploaded_file.name))
         if not os.path.exists(save_dest):
             with open(save_dest, "wb") as f:
                 f.write(uploaded_file.getbuffer())
@@ -1110,16 +1156,18 @@ def render_crowd_detection_page(source_key: str):
 
     with col_r:
         st.markdown("#### 📸 Recent Overcrowding Alerts")
-        crowd_files = sorted(
-            glob.glob(os.path.join(core.CROWD_ALERT_DIR, "*.jpg")),
-            key=os.path.getmtime,
-            reverse=True,
-        )[:4]
+        if REMOTE_INCIDENTS:
+            mgr = get_incident_manager()
+            records = mgr.filter_incidents(incident_type="Overcrowding")[:4]
+            crowd_files = [(image, record.id) for record in records if (image := mgr.snapshot(record))]
+        else:
+            paths = sorted(glob.glob(os.path.join(core.CROWD_ALERT_DIR, "*.jpg")), key=os.path.getmtime, reverse=True)
+            crowd_files = [(path, os.path.basename(path)) for path in paths[:4]]
         if crowd_files:
             g_cols = st.columns(2)
-            for i, cimg in enumerate(crowd_files):
+            for i, (image, caption) in enumerate(crowd_files):
                 with g_cols[i % 2]:
-                    st.image(cimg, caption=os.path.basename(cimg), use_column_width=True)
+                    st.image(image, caption=caption, use_column_width=True)
         else:
             st.info("No crowd alerts logged yet.")
 
@@ -1261,9 +1309,13 @@ def render_incident_history_page():
         gallery_cols = st.columns(3)
         for i, inc in enumerate(filtered[:12]):
             with gallery_cols[i % 3]:
-                if inc.snapshot_path and os.path.exists(inc.snapshot_path):
+                if REMOTE_INCIDENTS:
+                    image = mgr.snapshot(inc)
+                else:
+                    image = inc.snapshot_path if os.path.isfile(inc.snapshot_path) else None
+                if image:
                     st.image(
-                        inc.snapshot_path,
+                        image,
                         caption=f"{inc.id} | {inc.incident_type} | ID #{inc.track_id or 'N/A'}\n{inc.timestamp}",
                         use_column_width=True,
                     )
@@ -1309,19 +1361,24 @@ def render_analytics_reports_page():
     with col_b:
         st.markdown("##### 📑 Export as PDF Report")
         st.caption("Publication-grade PDF incident summary with metrics table and embedded evidence snapshots.")
-        pdf_path = os.path.join(core.REPORTS_DIR, "Latest_Incident_Report.pdf")
         if st.button("Generate & Download PDF Report", type="primary", use_container_width=True):
             with st.spinner("Generating PDF report..."):
-                ok = mgr.export_pdf_file(pdf_path)
-                if ok and os.path.exists(pdf_path):
-                    with open(pdf_path, "rb") as pf:
-                        st.download_button(
-                            label="⬇️ Click to Download PDF",
-                            data=pf.read(),
-                            file_name=f"Namma_Railway_Report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf",
-                            mime="application/pdf",
-                            use_container_width=True,
-                        )
+                if REMOTE_INCIDENTS:
+                    pdf = mgr.export_pdf()
+                else:
+                    pdf_path = os.path.join(core.REPORTS_DIR, "Latest_Incident_Report.pdf")
+                    pdf = None
+                    if mgr.export_pdf_file(pdf_path):
+                        with open(pdf_path, "rb") as report:
+                            pdf = report.read()
+                if pdf:
+                    st.download_button(
+                        label="⬇️ Click to Download PDF",
+                        data=pdf,
+                        file_name=f"Namma_Railway_Report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                    )
                 else:
                     st.error("Failed to generate PDF. Verify reportlab is installed.")
 
@@ -1333,34 +1390,36 @@ def render_settings_page():
     st.markdown("### ⚙️ System Settings & AI Configuration")
 
     st.markdown("#### 🤖 Telegram Bot Configuration")
-    bot = get_telegram_bot()
-
-    t1, t2 = st.columns(2)
-    with t1:
-        new_token = st.text_input("Telegram Bot Token", value=bot.token, type="password")
-    with t2:
-        new_chat_id = st.text_input("Telegram Chat ID", value=bot.chat_id)
-
-    b1, b2 = st.columns(2)
-    with b1:
+    if REMOTE_INCIDENTS:
+        bot = get_incident_manager()
+        configured = get_remote_telegram_status()["configured"]
+        st.caption("Telegram credentials configured." if configured else
+                   "Set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID in the host .env, then recreate the incidents service.")
+    else:
+        bot = get_telegram_bot()
+        t1, t2 = st.columns(2)
+        with t1:
+            new_token = st.text_input("Telegram Bot Token", value=bot.token, type="password")
+        with t2:
+            new_chat_id = st.text_input("Telegram Chat ID", value=bot.chat_id)
         if st.button("💾 Save Credentials to .env", use_container_width=True):
             bot.update_credentials(new_token, new_chat_id)
             env_path = os.path.join(core.BASE_DIR, ".env")
             try:
-                with open(env_path, "w") as f:
+                with open(env_path, "w", encoding="utf-8") as f:
                     f.write(f"TELEGRAM_TOKEN={new_token}\nTELEGRAM_CHAT_ID={new_chat_id}\n")
                 st.success("Credentials saved to .env file successfully!")
-            except Exception as e:
-                st.error(f"Error saving .env: {e}")
+            except OSError as exc:
+                st.error(f"Error saving .env: {exc}")
 
-    with b2:
-        if st.button("🔌 Test Telegram Connection", use_container_width=True):
-            with st.spinner("Pinging Telegram API..."):
-                ok, msg = bot.check_connection()
-                if ok:
-                    st.success(f"✅ {msg}")
-                else:
-                    st.error(f"❌ {msg}")
+    if st.button("🔌 Test Telegram Connection", use_container_width=True):
+        with st.spinner("Pinging Telegram API..."):
+            ok, msg = bot.check_connection()
+            get_remote_telegram_status.clear()
+            if ok:
+                st.success(f"✅ {msg}")
+            else:
+                st.error(f"❌ {msg}")
 
     st.divider()
     st.markdown("#### 🧠 AI Model & Detection Sensitivity")
@@ -1394,19 +1453,22 @@ render_header(hdr_slot, None, selected_source_label)
 
 nav = st.session_state.get("nav_page", "Dashboard")
 
-if nav == "Dashboard":
-    render_dashboard_page(selected_source_key, selected_source_label, hdr_slot)
-elif nav == "Video Library":
-    render_video_library_page()
-elif nav == "Live Monitoring":
-    render_live_monitoring_page(selected_source_key, selected_source_label)
-elif nav == "Crowd Detection":
-    render_crowd_detection_page(selected_source_key)
-elif nav == "Restricted Zone":
-    render_restricted_zone_page(selected_source_key, selected_source_label)
-elif nav == "Incident History":
-    render_incident_history_page()
-elif nav == "Analytics and Reports":
-    render_analytics_reports_page()
-elif nav == "Settings":
-    render_settings_page()
+try:
+    if nav == "Dashboard":
+        render_dashboard_page(selected_source_key, selected_source_label, hdr_slot)
+    elif nav == "Video Library":
+        render_video_library_page()
+    elif nav == "Live Monitoring":
+        render_live_monitoring_page(selected_source_key, selected_source_label)
+    elif nav == "Crowd Detection":
+        render_crowd_detection_page(selected_source_key)
+    elif nav == "Restricted Zone":
+        render_restricted_zone_page(selected_source_key, selected_source_label)
+    elif nav == "Incident History":
+        render_incident_history_page()
+    elif nav == "Analytics and Reports":
+        render_analytics_reports_page()
+    elif nav == "Settings":
+        render_settings_page()
+except ServiceError as exc:
+    st.error(str(exc))
